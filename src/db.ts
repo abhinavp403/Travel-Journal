@@ -4,6 +4,7 @@ export interface Trip {
   id: string
   title: string
   destination: string
+  stay?: string // address of the hotel or home base; map pins are searched for nearest to it
   startDate: string // YYYY-MM-DD
   endDate: string
   companions: string[]

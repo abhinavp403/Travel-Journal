@@ -6,6 +6,12 @@ export interface GeoPoint {
   bbox?: GeoCacheRow['bbox']
 }
 
+interface Hit {
+  lat: string
+  lon: string
+  boundingbox?: string[]
+}
+
 // OpenStreetMap's free search service allows at most one request per second.
 const MIN_GAP_MS = 1100
 let queue: Promise<unknown> = Promise.resolve()
@@ -13,44 +19,88 @@ let lastRequest = 0
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
-async function search(q: string): Promise<GeoPoint | null> {
-  await wait(Math.max(0, lastRequest + MIN_GAP_MS - Date.now()))
-  lastRequest = Date.now()
-  const res = await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&q=${encodeURIComponent(q)}`)
-  if (!res.ok) throw new Error(`Map search failed (${res.status})`)
-  const [hit] = (await res.json()) as { lat: string; lon: string; boundingbox?: string[] }[]
-  if (!hit) return null
-  const bbox = hit.boundingbox?.map(Number)
-  return { lat: Number(hit.lat), lng: Number(hit.lon), bbox: bbox?.length === 4 ? (bbox as GeoCacheRow['bbox']) : undefined }
+const toPoint = (h: Hit): GeoPoint => {
+  const bbox = h.boundingbox?.map(Number)
+  return { lat: Number(h.lat), lng: Number(h.lon), bbox: bbox?.length === 4 ? (bbox as GeoCacheRow['bbox']) : undefined }
 }
 
-/** Look up a place name. Results (including "not found") are remembered; network failures are not. */
-export async function geocode(query: string): Promise<GeoPoint | null> {
-  const q = query.trim().toLowerCase()
-  if (!q) return null
-  const cached = await db.geocache.get(q)
-  if (cached) return cached.found ? { lat: cached.lat!, lng: cached.lng!, bbox: cached.bbox } : null
+async function search(q: string, extra: Record<string, string> = {}): Promise<GeoPoint[]> {
+  await wait(Math.max(0, lastRequest + MIN_GAP_MS - Date.now()))
+  lastRequest = Date.now()
+  const params = new URLSearchParams({ format: 'jsonv2', q, limit: '1', ...extra })
+  const res = await fetch(`https://nominatim.openstreetmap.org/search?${params}`)
+  if (!res.ok) throw new Error(`Map search failed (${res.status})`)
+  return ((await res.json()) as Hit[]).map(toPoint)
+}
+
+/**
+ * Run a lookup through the one-request-per-second queue, remembering the result (including "not found")
+ * under `key`. Network failures are not remembered.
+ */
+async function cached(key: string, run: () => Promise<GeoPoint | null>): Promise<GeoPoint | null> {
+  const k = key.trim().toLowerCase()
+  const read = async () => {
+    const row = await db.geocache.get(k)
+    return row && { point: row.found ? { lat: row.lat!, lng: row.lng!, bbox: row.bbox } : null }
+  }
+  const hit = await read()
+  if (hit) return hit.point
 
   const job = queue.then(async () => {
-    const again = await db.geocache.get(q) // another caller may have fetched it while we queued
-    if (again) return again.found ? { lat: again.lat!, lng: again.lng!, bbox: again.bbox } : null
-    const point = await search(q)
-    await db.geocache.put({ q, found: !!point, ...point, at: Date.now() })
+    const again = await read() // another caller may have fetched it while we queued
+    if (again) return again.point
+    const point = await run()
+    await db.geocache.put({ q: k, found: !!point, ...point, at: Date.now() })
     return point
   })
   queue = job.catch(() => undefined)
   return job
 }
 
+/** Look up a place name or address: the search service's single best match. */
+export function geocode(query: string): Promise<GeoPoint | null> {
+  if (!query.trim()) return Promise.resolve(null)
+  return cached(query, async () => (await search(query))[0] ?? null)
+}
+
 const KM_PER_DEG = 111
 
-/** True when `p` plausibly belongs to a trip to `dest`: inside its area (plus a margin) or within ~300 km. */
-export function isNear(p: GeoPoint, dest: GeoPoint) {
-  if (dest.bbox) {
-    const [s, n, w, e] = dest.bbox
-    if (p.lat >= s - 1 && p.lat <= n + 1 && p.lng >= w - 1 && p.lng <= e + 1) return true
-  }
-  const dLat = (p.lat - dest.lat) * KM_PER_DEG
-  const dLng = (p.lng - dest.lng) * KM_PER_DEG * Math.cos((dest.lat * Math.PI) / 180)
-  return Math.hypot(dLat, dLng) < 300
+export function distanceKm(a: GeoPoint, b: GeoPoint) {
+  const dLat = (a.lat - b.lat) * KM_PER_DEG
+  const dLng = (a.lng - b.lng) * KM_PER_DEG * Math.cos((b.lat * Math.PI) / 180)
+  return Math.hypot(dLat, dLng)
+}
+
+const nearest = (hits: GeoPoint[], anchor: GeoPoint) =>
+  hits.reduce<GeoPoint | null>((best, h) => (!best || distanceKm(h, anchor) < distanceKm(best, anchor) ? h : best), null)
+
+/**
+ * Find the match for `place` closest to `anchor` (usually where the traveler stayed), no further than `maxKm`.
+ *  1. Search a tight box of about 4 km around the anchor, then a wider one of about `boxKm`, taking the nearest
+ *     of up to 10 matches. This finds "Whole Foods" as the branch down the street rather than the first one in
+ *     the index (the search ranks by importance, not distance, so the tight box matters for chains).
+ *  2. If neither box has a match, search "place, area" without a box and take the nearest match within `maxKm`.
+ */
+export function geocodeNear(place: string, area: string, anchor: GeoPoint, boxKm = 30, maxKm = 80): Promise<GeoPoint | null> {
+  const key = `near2 ${anchor.lat.toFixed(3)},${anchor.lng.toFixed(3)} ${boxKm}/${maxKm} | ${place} | ${area}`
+  return cached(key, async () => {
+    for (const km of [4, boxKm]) {
+      const dLat = km / KM_PER_DEG
+      const dLng = km / (KM_PER_DEG * Math.cos((anchor.lat * Math.PI) / 180))
+      const viewbox = [anchor.lng - dLng, anchor.lat + dLat, anchor.lng + dLng, anchor.lat - dLat].map((n) => n.toFixed(5)).join(',')
+      const inBox = await search(place, { viewbox, bounded: '1', limit: '10' })
+      if (inBox.length) return nearest(inBox, anchor)
+    }
+
+    const wide = (await search(`${place}, ${area}`, { limit: '10' })).filter((h) => distanceKm(h, anchor) <= maxKm)
+    return nearest(wide, anchor)
+  })
+}
+
+/** How far from the anchor to accept a pin: the destination's own size, at least `min` km and at most 300 km. */
+export function reachKm(dest: GeoPoint | null | undefined, min = 40) {
+  if (!dest?.bbox) return min
+  const [s, n, w, e] = dest.bbox
+  const half = Math.max(distanceKm({ lat: s, lng: w }, { lat: n, lng: w }), distanceKm({ lat: s, lng: w }, { lat: s, lng: e })) / 2
+  return Math.min(300, Math.max(min, half * 1.5))
 }

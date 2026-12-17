@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
-import { Loader2, MapPin, MousePointerClick, Search, X } from 'lucide-react'
+import { BedDouble, Loader2, MapPin, MousePointerClick, Search, X } from 'lucide-react'
 import { db, type Day, type PlaceFix, type Trip } from '../db'
-import { geocode, isNear, type GeoPoint } from '../geocode'
+import { geocode, geocodeNear, reachKm, type GeoPoint } from '../geocode'
 import { momentsOf } from './DayTimeline'
 
 interface Stop {
@@ -12,8 +12,18 @@ interface Stop {
   fix?: PlaceFix
   /** changes whenever the way this stop is located changes, so it gets looked up again */
   lookupKey: string
-  moments: { day: number; title: string }[]
+  moments: { day: number; title: string; lodging: boolean }[]
 }
+
+/** The point every other pin is searched near: where the traveler stayed, or failing that the destination's centre. */
+interface Anchor {
+  point: GeoPoint
+  source: 'stay' | 'hotel' | 'destination'
+  label: string
+  stopKey?: string // set when the anchor is one of the timeline's own places
+}
+
+const LODGING = /\b(check(ed)?[- ]?(in|out)|hotel|hostel|motel|inn|airbnb|resort|lodge|stay(ed|ing)?|accommodation)\b/i
 
 const TILES = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'
 const ATTRIBUTION = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
@@ -21,6 +31,7 @@ const ATTRIBUTION = '&copy; <a href="https://www.openstreetmap.org/copyright">Op
 export default function TripMap({ trip, days }: { trip: Trip; days: Day[] }) {
   const [dayFilter, setDayFilter] = useState(0) // 0 = whole trip
   const [dest, setDest] = useState<GeoPoint | null>()
+  const [anchor, setAnchor] = useState<Anchor | null>(null)
   const [points, setPoints] = useState<Record<string, GeoPoint | null>>({})
   const [failed, setFailed] = useState(false)
 
@@ -34,16 +45,23 @@ export default function TripMap({ trip, days }: { trip: Trip; days: Day[] }) {
         const key = place.toLowerCase()
         if (!byPlace.has(key)) {
           const fix = trip.placeFixes?.[key]
-          byPlace.set(key, { key, place, fix, lookupKey: `${key}|${trip.destination}|${JSON.stringify(fix ?? null)}`, moments: [] })
+          byPlace.set(key, { key, place, fix, lookupKey: `${key}|${trip.destination}|${trip.stay ?? ''}|${JSON.stringify(fix ?? null)}`, moments: [] })
         }
-        byPlace.get(key)!.moments.push({ day: i + 1, title: m.title })
+        byPlace.get(key)!.moments.push({ day: i + 1, title: m.title, lodging: LODGING.test(`${m.title} ${m.detail ?? ''} ${place}`) })
       }),
     )
     return [...byPlace.values()]
-  }, [days, trip.destination, trip.placeFixes])
+  }, [days, trip.destination, trip.stay, trip.placeFixes])
   const lookupKeys = stops.map((s) => s.lookupKey).join('\n')
 
-  // look places up one at a time (the free search service allows one request per second)
+  /*
+   * Placing pins, one lookup at a time (the free search service allows one request per second):
+   *  1. Find the destination, which sets how far from the anchor a pin may be (its own size, 40 to 300 km).
+   *  2. Find the anchor: the "Where you stayed" address if there is one; otherwise the first timeline place
+   *     that looks like lodging (a check-in, a hotel, an Airbnb); otherwise the destination's centre.
+   *  3. For every other place, take the match nearest the anchor: first inside a ~30 km box around it,
+   *     then from a wider search, still within reach. Hand-made fixes always win.
+   */
   useEffect(() => {
     let cancelled = false
     setFailed(false)
@@ -52,14 +70,25 @@ export default function TripMap({ trip, days }: { trip: Trip; days: Day[] }) {
         const d = await geocode(trip.destination)
         if (cancelled) return
         setDest(d)
+        const reach = reachKm(d)
+
+        let base: Anchor | null = null
+        const stayPoint = trip.stay ? await geocode(trip.stay) : null
+        if (stayPoint) base = { point: stayPoint, source: 'stay', label: trip.stay! }
+        else if (d) {
+          const lodging = stops.find((s) => !s.fix && s.moments.some((m) => m.lodging))
+          const lp = lodging && (await geocodeNear(lodging.place, trip.destination, d, reach, reach))
+          base = lodging && lp ? { point: lp, source: 'hotel', label: lodging.place, stopKey: lodging.key } : { point: d, source: 'destination', label: trip.destination }
+        }
+        if (cancelled) return
+        setAnchor(base)
+
         for (const s of stops) {
           let p: GeoPoint | null
           if (s.fix?.lat != null && s.fix.lng != null) p = { lat: s.fix.lat, lng: s.fix.lng }
-          else if (s.fix?.query) p = await geocode(s.fix.query)
-          else {
-            const near = (x: GeoPoint | null) => (x && (!d || isNear(x, d)) ? x : null)
-            p = near(await geocode(`${s.place}, ${trip.destination}`)) ?? near(await geocode(s.place))
-          }
+          else if (s.fix?.query) p = base ? ((await geocodeNear(s.fix.query, trip.destination, base.point, 30, reach)) ?? (await geocode(s.fix.query))) : await geocode(s.fix.query)
+          else if (s.key === base?.stopKey) p = base.point
+          else p = base ? await geocodeNear(s.place, trip.destination, base.point, 30, reach) : null
           if (cancelled) return
           setPoints((prev) => ({ ...prev, [s.lookupKey]: p }))
         }
@@ -70,7 +99,27 @@ export default function TripMap({ trip, days }: { trip: Trip; days: Day[] }) {
     return () => {
       cancelled = true
     }
-  }, [trip.destination, lookupKeys]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [trip.destination, trip.stay, lookupKeys]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ---- setting where you stayed, from the map ----
+  const [stayDraft, setStayDraft] = useState('')
+  const [savingStay, setSavingStay] = useState(false)
+  const [stayError, setStayError] = useState('')
+  const onSaveStay = async (e: FormEvent) => {
+    e.preventDefault()
+    const q = stayDraft.trim()
+    if (!q) return
+    setSavingStay(true)
+    setStayError('')
+    try {
+      if (await geocode(q)) await db.trips.update(trip.id, { stay: q })
+      else setStayError("Couldn't find that address. Include the street, city and state or country.")
+    } catch {
+      setStayError("Couldn't reach the map search. Check your internet connection.")
+    } finally {
+      setSavingStay(false)
+    }
+  }
 
   // ---- fixing a place by hand ----
   const [editing, setEditing] = useState<string | null>(null) // stop key
@@ -106,7 +155,8 @@ export default function TripMap({ trip, days }: { trip: Trip; days: Day[] }) {
     setFinding(true)
     setEditError('')
     try {
-      if (await geocode(q)) await saveFix(editing, { query: q })
+      const found = (anchor && (await geocodeNear(q, trip.destination, anchor.point, 30, reachKm(dest)))) ?? (await geocode(q))
+      if (found) await saveFix(editing, { query: q })
       else setEditError("Couldn't find that either. Try the full street address with city, or click the spot on the map.")
     } catch {
       setEditError("Couldn't reach the map search. Check your internet connection.")
@@ -140,13 +190,31 @@ export default function TripMap({ trip, days }: { trip: Trip; days: Day[] }) {
   const shown = stops
     .map((s, i) => ({ ...s, n: i + 1, point: points[s.lookupKey] }))
     .filter((s) => s.point && (!dayFilter || s.moments.some((m) => m.day === dayFilter)))
-  const drawKey = shown.map((s) => `${s.n}:${s.point!.lat},${s.point!.lng}`).join('|') + `#${dest?.lat},${dest?.lng}#${dayFilter}`
+  const drawKey = shown.map((s) => `${s.n}:${s.point!.lat},${s.point!.lng}`).join('|') + `#${dest?.lat},${dest?.lng}#${anchor?.source}:${anchor?.point.lat},${anchor?.point.lng}#${dayFilter}`
 
   useEffect(() => {
     const m = map.current
     const g = layer.current
     if (!m || !g) return
     g.clearLayers()
+
+    // home base: drawn when it isn't already one of the numbered pins
+    const home = anchor && anchor.source === 'stay' ? L.latLng(anchor.point.lat, anchor.point.lng) : null
+    if (home) {
+      const tip = document.createElement('div')
+      const name = document.createElement('strong')
+      name.textContent = 'Where you stayed'
+      const addr = document.createElement('div')
+      addr.textContent = anchor!.label
+      tip.append(name, addr)
+      L.marker(home, {
+        icon: L.divIcon({ className: '', html: '<span class="map-home">🏨</span>', iconSize: [38, 38], iconAnchor: [19, 19], popupAnchor: [0, -20] }),
+        title: 'Where you stayed',
+        zIndexOffset: -100,
+      })
+        .bindPopup(tip)
+        .addTo(g)
+    }
 
     const latlngs = shown.map((s) => L.latLng(s.point!.lat, s.point!.lng))
     if (latlngs.length > 1) {
@@ -181,8 +249,9 @@ export default function TripMap({ trip, days }: { trip: Trip; days: Day[] }) {
       L.marker(latlngs[i], { icon, title: s.place }).bindPopup(box).addTo(g)
     })
 
-    if (latlngs.length > 1) m.fitBounds(L.latLngBounds(latlngs), { padding: [48, 48], maxZoom: 15 })
-    else if (latlngs.length === 1) m.setView(latlngs[0], 14)
+    const all = home ? [...latlngs, home] : latlngs
+    if (all.length > 1) m.fitBounds(L.latLngBounds(all), { padding: [48, 48], maxZoom: 15 })
+    else if (all.length === 1) m.setView(all[0], 14)
     else if (dest) {
       if (dest.bbox) m.fitBounds([[dest.bbox[0], dest.bbox[2]], [dest.bbox[1], dest.bbox[3]]], { maxZoom: 12 })
       else m.setView([dest.lat, dest.lng], 11)
@@ -271,6 +340,34 @@ export default function TripMap({ trip, days }: { trip: Trip; days: Day[] }) {
 
       <div className="mt-3 space-y-2 text-sm text-ink-soft">
         {failed && <p className="text-terracotta">Couldn't reach the map search. Check your internet connection and reload.</p>}
+        {!failed && dest && stops.length > 0 && anchor?.source === 'destination' && !editing && (
+          <form onSubmit={onSaveStay} className="glass rounded-2xl p-4">
+            <p className="flex items-center gap-2 font-medium text-ink">
+              <BedDouble size={16} /> Where did you stay?
+            </p>
+            <p className="mt-0.5">Add your hotel's address and every pin is matched to the spot nearest it.</p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <input
+                value={stayDraft}
+                onChange={(e) => setStayDraft(e.target.value)}
+                placeholder="e.g. 1630 E 6th St, Austin, TX"
+                className="field min-w-0 flex-1 !py-2.5"
+              />
+              <button
+                disabled={savingStay || !stayDraft.trim()}
+                className="flex items-center gap-2 rounded-full bg-ink px-5 py-2.5 text-sm font-semibold text-paper transition hover:-translate-y-0.5 disabled:translate-y-0 disabled:opacity-40"
+              >
+                {savingStay && <Loader2 size={15} className="animate-spin" />} Save
+              </button>
+            </div>
+            {stayError && <p className="mt-2 font-medium text-terracotta">{stayError}</p>}
+          </form>
+        )}
+        {anchor && anchor.source !== 'destination' && (
+          <p className="flex items-center gap-1.5">
+            <BedDouble size={14} /> Pins are matched nearest to {anchor.source === 'stay' ? 'where you stayed' : anchor.label}.
+          </p>
+        )}
         {!failed && dest === null && <p>Couldn't find “{trip.destination}” on the map. Try a more specific destination in the trip details.</p>}
         {stops.length === 0 && <p>No places yet. Open Edit notes, copy the prompt again and paste Claude's new reply to pin your moments here.</p>}
         {missing.length > 0 && (

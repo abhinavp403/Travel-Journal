@@ -17,6 +17,7 @@ export default function TripFormModal({ open, onClose, trip, onSaved }: Props) {
   const today = toISO(new Date())
   const [title, setTitle] = useState('')
   const [destination, setDestination] = useState('')
+  const [stay, setStay] = useState('')
   const [startDate, setStart] = useState(today)
   const [endDate, setEnd] = useState(today)
   const [companions, setCompanions] = useState<string[]>([])
@@ -37,6 +38,7 @@ export default function TripFormModal({ open, onClose, trip, onSaved }: Props) {
     if (!open) return
     setTitle(trip?.title ?? '')
     setDestination(trip?.destination ?? '')
+    setStay(trip?.stay ?? '')
     setStart(trip?.startDate ?? today)
     setEnd(trip?.endDate ?? today)
     setCompanions(trip?.companions ?? [])
@@ -81,6 +83,7 @@ export default function TripFormModal({ open, onClose, trip, onSaved }: Props) {
       coverMediaId: trip?.coverMediaId,
       title: title.trim() || destination.trim(),
       destination: destination.trim(),
+      stay: stay.trim() || undefined,
       startDate,
       endDate,
       companions: finalCompanions,
@@ -174,6 +177,16 @@ export default function TripFormModal({ open, onClose, trip, onSaved }: Props) {
                   <input type="date" className="field" value={endDate} min={startDate} onChange={(e) => setEnd(e.target.value)} />
                 </Field>
               </div>
+
+              <Field label="Where you stayed (optional)">
+                <input
+                  className="field"
+                  placeholder="Hotel name or address, e.g. 1630 E 6th St, Austin, TX"
+                  value={stay}
+                  onChange={(e) => setStay(e.target.value)}
+                />
+                <span className="mt-1 block text-xs text-ink-soft">Map pins are matched to the spot nearest here.</span>
+              </Field>
 
               <Field label="Travel companions">
                 <div className="field flex flex-wrap items-center gap-2 !py-2">
